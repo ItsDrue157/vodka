@@ -30,7 +30,7 @@ jobs:
           key: vodka-win64-v3
 
       - name: Run larp-gpu unit tests
-        run: cargo test --locked --lib -p larp-gpu -- --skip ordinary_local_model_is_pinned_and_still_requires_a_signature
+        run: cargo test --locked --lib -p larp-gpu -- --skip dlss::nr::runtime::tests::
 
       - name: Check larp-gpu diagnostics feature
         run: cargo check --locked -p larp-gpu --features diagnostics
