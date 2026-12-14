@@ -30,7 +30,8 @@ jobs:
           key: vodka-win64-v3
 
       - name: Run larp-gpu unit tests
-        run: cargo test --locked --lib -p larp-gpu -- --skip dlss::nr::runtime::tests::
+        run: |
+          cargo test --locked --lib -p larp-gpu -- --skip 'dlss::nr::runtime::tests::'
 
       - name: Check larp-gpu diagnostics feature
         run: cargo check --locked -p larp-gpu --features diagnostics
