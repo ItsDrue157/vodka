@@ -2338,8 +2338,16 @@ impl HostHeap {
 
     /// Report the hold under the same slot lock that judged the record.
     /// A second check after unlocking could race the return to the pool.
+    #[cfg(test)]
     pub(crate) fn mirror_for_heap_pass(&self, index: u32, handle: u64) -> Mirrored {
-        self.make_from(index, handle, By::HeapPass, false)
+        self.mirror_for_heap_pass_resolved(index, handle).0
+    }
+
+    /// [`HostHeap::mirror_for_heap_pass`], with the host copy the slot was
+    /// made on when this call made it ([`buffer_copy_watched_with`] takes it
+    /// instead of looking the copy up again); `None` on every other path.
+    pub(crate) fn mirror_for_heap_pass_resolved(&self, index: u32, handle: u64) -> (Mirrored, Option<BufferCopy>) {
+        self.make_from_resolved(index, handle, By::HeapPass, false)
     }
 
     /// [`HostHeap::mirror_by`]; `again`: the record is taken for changed
@@ -2358,6 +2366,13 @@ impl HostHeap {
     /// any making of the record makes the slot, and a record of no view
     /// makes it null.
     fn make_from(&self, index: u32, handle: u64, by: By, again: bool) -> Mirrored {
+        self.make_from_resolved(index, handle, by, again).0
+    }
+
+    /// [`HostHeap::make_from`], with the host copy a [`By::HeapPass`] making
+    /// of a buffer view found for the slot (`make_inner`'s), so the pass need
+    /// not look it up again. `None` wherever this call made nothing.
+    fn make_from_resolved(&self, index: u32, handle: u64, by: By, again: bool) -> (Mirrored, Option<BufferCopy>) {
         let _zone = larp_tracy::zone_fine!("views: mirror a title slot");
         let for_draw = matches!(by, By::Draw | By::HeapPass);
         // Diagnostics: the title slots device calls write (they must lie
@@ -2382,7 +2397,7 @@ impl HostHeap {
                     "host view heap: a title slot past its end, not made"
                 );
             }
-            return Mirrored::Resolved(None);
+            return (Mirrored::Resolved(None), None);
         }
         // Original VODKA lock-free fast path for already-published draw slots:
         // avoids serializing all translator threads on `self.made` mutex when
@@ -2396,7 +2411,7 @@ impl HostHeap {
                     && self.made_ready[index as usize].load(std::sync::atomic::Ordering::Acquire) == key
                     && let Some(view) = view_at(i, generation)
                 {
-                    return Mirrored::Resolved(Some(view));
+                    return (Mirrored::Resolved(Some(view)), None);
                 }
             }
         }
@@ -2429,10 +2444,10 @@ impl HostHeap {
         // the slot.
         let current = if view.is_some() { key } else { 0 };
         if (again || made.get() != current) && crate::texevents::freed_held(handle, view.as_ref(), for_draw) {
-            return Mirrored::Resolved(view);
+            return (Mirrored::Resolved(view), None);
         }
         if self.amd && view.is_none() && crate::slotfree::waits(handle) {
-            return Mirrored::Held;
+            return (Mirrored::Held, None);
         }
         let Some(view) = view else {
             // Not a view of ours (never written, or of a resource the
@@ -2523,7 +2538,7 @@ impl HostHeap {
                     crate::texevents::not_held(handle);
                 }
             }
-            return Mirrored::Resolved(None);
+            return (Mirrored::Resolved(None), None);
         };
         if !again && made.get() == key {
             // The title wrote back the view the slot shows: a hold of the
@@ -2557,7 +2572,7 @@ impl HostHeap {
                             #[cfg(feature = "diagnostics")]
                             super::RECORDS[super::REMADE_KEPT].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                         }
-                        return Mirrored::Resolved(Some(view));
+                        return (Mirrored::Resolved(Some(view)), None);
                     }
                     crate::texevents::Hold::Make(m, found) => (making, judged) = (m, Some(found)),
                 }
@@ -2638,6 +2653,7 @@ impl HostHeap {
                 n::path(if for_draw { n::PATH_DRAW } else { n::PATH_WRITTEN });
             }
             let at = self.write_cpu(index);
+            let mut resolved: Option<BufferCopy> = None;
             // With the bytes a raw buffer view begins early by.
             let kept = if later {
                 None
@@ -2669,7 +2685,18 @@ impl HostHeap {
                 }
                 event.map(|(kept, _, shape)| (kept, 0, shape))
             } else {
-                match make_shaped(&view, at) {
+                // The heap pass keeps the host copy the slot is made on.
+                let shaped = if by == By::HeapPass {
+                    make_inner(&view, at).map(|made| {
+                        made.map(|(kept, shift, shape, found)| {
+                            resolved = found;
+                            (kept, shift, shape)
+                        })
+                    })
+                } else {
+                    make_shaped(&view, at)
+                };
+                match shaped {
                     Ok(kept) => kept,
                     Err(error) => {
                         publication = Err(error);
@@ -2723,10 +2750,11 @@ impl HostHeap {
             if publication.is_err() && by == By::HeapPass {
                 // Drop any old pick. Looking up the copy again here could
                 // associate a new upload with the neutral descriptor.
-                return Mirrored::Resolved(None);
+                return (Mirrored::Resolved(None), None);
             }
+            return (Mirrored::Resolved(Some(view)), resolved);
         }
-        Mirrored::Resolved(Some(view))
+        (Mirrored::Resolved(Some(view)), None)
     }
 
     /// Skips the heap's making lock when the sampler already shows this record.
@@ -3007,7 +3035,8 @@ fn buffer_extent_with_read_end(view: &View, read_end: Option<u64>) -> Option<(u6
     }
 }
 
-type BufferCopy = (crate::shadow::Found, u64, u64);
+/// A host copy, and the title memory (address, bytes) it is found by.
+pub(crate) type BufferCopy = (crate::shadow::Found, u64, u64);
 
 /// The host copy buffer view `view` reads, and the title range (address,
 /// bytes) it reads there; `None` for other views and empty ranges.
@@ -3052,6 +3081,30 @@ pub(crate) fn buffer_copy_watched(
         && address - base < width.max(1)
         && let Some(shadow) = crate::shadow::try_found(base, width)?
     {
+        return Ok(Some((Some((shadow, address, len)), watch)));
+    }
+    let found = crate::shadow::try_found(address, len)?.map(|shadow| (shadow, address, len));
+    Ok(Some((found, watch)))
+}
+
+/// [`buffer_copy_watched`], given the copy the slot's making already found
+/// by the view's whole buffer (`pre_resolved`: the copy, its base and width,
+/// as [`HostHeap::mirror_for_heap_pass_resolved`] gives it): that lookup is
+/// not repeated when the range the view reads begins inside it.
+pub(crate) fn buffer_copy_watched_with(
+    view: &View,
+    pre_resolved: Option<BufferCopy>,
+) -> MakeResult<(Option<BufferCopy>, (u64, u64))> {
+    let Some((shadow, base, width)) = pre_resolved else {
+        return buffer_copy_watched(view);
+    };
+    let Some((address, len)) = buffer_range(view).filter(|&(_, len)| len != 0) else {
+        return Ok(None);
+    };
+    let end = address.saturating_add(len);
+    let watch = (base.min(address), base.saturating_add(width.max(1)).max(end));
+    // (The console is lax: a view may begin past its buffer's end.)
+    if address >= base && address - base < width.max(1) {
         return Ok(Some((Some((shadow, address, len)), watch)));
     }
     let found = crate::shadow::try_found(address, len)?.map(|shadow| (shadow, address, len));
@@ -5094,6 +5147,15 @@ pub(super) fn null_view(at: D3D12_CPU_DESCRIPTOR_HANDLE) {
 mod tests {
     use super::*;
     use std::collections::HashSet;
+
+    #[test]
+    fn buffer_copy_watched_with_nothing_resolved_answers_as_a_fresh_lookup() {
+        // Not a buffer shader or unordered view: no range, so no copy is
+        // looked up either way.
+        let view = View::Constant(0x1000, 256);
+        assert!(matches!(buffer_copy_watched_with(&view, None), Ok(None)));
+        assert!(matches!(buffer_copy_watched(&view), Ok(None)));
+    }
 
     #[test]
     fn view_heap_refuses_missing_cpu_copy_sources_but_samplers_need_none() {

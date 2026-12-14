@@ -2795,6 +2795,20 @@ pub(crate) fn input_report(frames: f64) {
 /// index ([`State::heap_buffers`]), and the microseconds they took.
 pub(crate) static HEAP_BUFFER_PASSES: AtomicU64 = AtomicU64::new(0);
 pub(crate) static HEAP_BUFFER_MICROS: AtomicU64 = AtomicU64::new(0);
+/// The heap pass's slow-pass trace threshold in microseconds, from
+/// `LARP_HEAP_TRACE_MS` (else `LARP_THIN_TRACE_MS`); 0 (the default) is off.
+/// A pass that takes at least that long says its phases in one line.
+fn heap_trace_us() -> u64 {
+    static US: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *US.get_or_init(|| {
+        std::env::var("LARP_HEAP_TRACE_MS")
+            .or_else(|_| std::env::var("LARP_THIN_TRACE_MS"))
+            .ok()
+            .and_then(|raw| raw.trim().parse::<u64>().ok())
+            .unwrap_or(0)
+            .saturating_mul(1_000)
+    })
+}
 /// Buffer views the pass looked at, and the host copies it refreshed.
 pub(crate) static HEAP_PASS_VIEWS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 /// Of the views looked at, by what named them: the slot was written; a
@@ -5819,6 +5833,10 @@ impl State {
         // it is named below.
         static GONE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
         let mut alive = !GONE.load(Ordering::Relaxed) && crate::descriptor::host::device_removed().is_none();
+        // The slow-pass trace (`heap_trace_us`): no clock is read when off.
+        let threshold_us = heap_trace_us();
+        let mirror_started = (threshold_us > 0).then(std::time::Instant::now);
+        let mut reused_lookup = 0usize;
         for (n, &index) in slots.iter().enumerate() {
             // For a slot of the sweep's share: whether the title wrote it
             // since the pass began, and the counts now. Taken before the
@@ -5827,7 +5845,11 @@ impl State {
             let swept = (n >= named)
                 .then(|| (host.buffer_changed(index), crate::descriptor::stage::seq(), crate::descriptor::ended_count()));
             let handle = heap.handle(index);
-            let mirrored = handle.map_or(Mirrored::Resolved(None), |handle| host.mirror_for_heap_pass(index, handle));
+            // With the copy the slot's making found, if this pass made it.
+            let (mirrored, pre_resolved) = handle.map_or((Mirrored::Resolved(None), None), |handle| {
+                host.mirror_for_heap_pass_resolved(index, handle)
+            });
+            reused_lookup += usize::from(pre_resolved.is_some());
             picks.refresh(index, mirrored, |_picks, view| {
                 let now = match (&view, handle) {
                     (Some(view), Some(handle)) => {
@@ -5848,7 +5870,7 @@ impl State {
                         }
                         // The copy the slot shows (`buffer_copy`), not the one
                         // the view's range alone would find.
-                        crate::descriptor::host::buffer_copy_watched(view).ok().flatten().map(|(found, watch)| {
+                        crate::descriptor::host::buffer_copy_watched_with(view, pre_resolved).ok().flatten().map(|(found, watch)| {
                             let copy = found.map(|(shadow, address, len)| {
                                 #[cfg(feature = "diagnostics")]
                                 if host.shows(index, &shadow.buffer) == Some(false) {
@@ -5905,10 +5927,12 @@ impl State {
                 now
             });
         }
+        let mirror_us = mirror_started.map_or(0, |at| at.elapsed().as_micros() as u64);
         // Per host copy, the span its picked views cover ([`Picks`]' own).
         let views = picks.views;
         let spans = picks.published_spans();
         drop(kept);
+        let defer_started = (threshold_us > 0).then(std::time::Instant::now);
         // The pass itself is gated to once per frame above, so every copy's
         // span is already refreshed at most once a frame (including unwatched
         // memory, which must be refreshed every frame so streamed geometry is
@@ -5939,6 +5963,26 @@ impl State {
             }
         }
         pass.finish();
+        if let Some(defer_started) = defer_started {
+            let defer_us = defer_started.elapsed().as_micros() as u64;
+            let total_us = started.elapsed().as_micros() as u64;
+            if total_us >= threshold_us {
+                tracing::info!(
+                    total_ms = total_us as f64 / 1_000.0,
+                    mirror_ms = mirror_us as f64 / 1_000.0,
+                    defer_ms = defer_us as f64 / 1_000.0,
+                    slots = slots.len(),
+                    written = why[0],
+                    released = why[1],
+                    changes = why[2],
+                    all = why[3],
+                    reused_lookup,
+                    spans = spans.len(),
+                    views,
+                    "buffer views picked by index: a slow heap pass"
+                );
+            }
+        }
         HEAP_PASS_VIEWS[0].fetch_add(slots.len() as u64, Ordering::Relaxed);
         HEAP_PASS_VIEWS[1].fetch_add(spans.len() as u64, Ordering::Relaxed);
         HEAP_BUFFER_PASSES.fetch_add(1, Ordering::Relaxed);
