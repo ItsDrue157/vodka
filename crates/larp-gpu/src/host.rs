@@ -15573,6 +15573,10 @@ struct Meter {
     copy_stats_frames: u64,
     drawn: u64,
     logged: std::time::Instant,
+    /// Frames since the last logged line, for counters accumulated over the
+    /// whole logging interval rather than the last second
+    /// (`crate::submitahead::line`).
+    logged_frames: u32,
     /// When the frame before was presented, and the times between
     /// presents since the last logged line, in microseconds
     /// ([`Meter::intervals_line`]).
@@ -15595,6 +15599,7 @@ impl Meter {
             copy_stats_frames: 0,
             drawn: crate::draw::drawn(),
             logged: now,
+            logged_frames: 0,
             presented: None,
             intervals: Vec::new(),
             prep_copies: HitchCopies::default(),
@@ -15701,6 +15706,7 @@ impl Meter {
         #[cfg(feature = "diagnostics")]
         crate::copystat::presented();
         self.frames += 1;
+        self.logged_frames += 1;
         #[cfg(feature = "diagnostics")]
         {
             self.copy_stats_frames += 1;
@@ -15905,7 +15911,10 @@ impl Meter {
         if self.logged.elapsed() >= std::time::Duration::from_secs(5) {
             self.logged = std::time::Instant::now();
             self.intervals_line();
-            crate::submitahead::line(frames);
+            // submitahead's counters accumulate over the whole logging
+            // interval, not just the last second's `frames`.
+            let logged_frames = f64::from(std::mem::replace(&mut self.logged_frames, 0));
+            crate::submitahead::line(logged_frames);
             crate::reflex::line();
             #[cfg(feature = "diagnostics")]
             crate::descriptor::makings_line();

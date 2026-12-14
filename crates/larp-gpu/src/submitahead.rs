@@ -74,6 +74,33 @@ pub(crate) fn on() -> bool {
     })
 }
 
+/// The Win32 thread priority and its name for a `LARP_SUBMIT_AHEAD_PRIORITY`
+/// value: `normal`/`0`, `above_normal`/`above`/`1`, or (`highest`/`2`, unset,
+/// or anything else) `highest`.
+fn parse_worker_priority(raw: Option<&str>) -> (i32, &'static str) {
+    use windows::Win32::System::Threading::{
+        THREAD_PRIORITY_ABOVE_NORMAL, THREAD_PRIORITY_HIGHEST, THREAD_PRIORITY_NORMAL,
+    };
+    let raw = raw.map(str::trim).unwrap_or("");
+    let is = |name: &str| raw.eq_ignore_ascii_case(name);
+    if is("normal") || raw == "0" {
+        (THREAD_PRIORITY_NORMAL.0, "normal")
+    } else if is("above_normal") || is("above") || raw == "1" {
+        (THREAD_PRIORITY_ABOVE_NORMAL.0, "above_normal")
+    } else {
+        (THREAD_PRIORITY_HIGHEST.0, "highest")
+    }
+}
+
+/// `larp-submit-ahead`'s thread priority (`LARP_SUBMIT_AHEAD_PRIORITY`, default `highest`).
+fn worker_priority() -> (i32, &'static str) {
+    static PRIORITY: OnceLock<(i32, &'static str)> = OnceLock::new();
+    *PRIORITY.get_or_init(|| {
+        let raw = std::env::var("LARP_SUBMIT_AHEAD_PRIORITY").ok();
+        parse_worker_priority(raw.as_deref())
+    })
+}
+
 /// A call queued for `larp-submit-ahead`.
 enum Work {
     /// A detached title submission.
@@ -232,12 +259,18 @@ fn run(work: Work) {
 fn worker() {
     WORKER.set(true);
     crate::host::frame_thread();
-    // Match the title's submit thread priority so queued submissions are not delayed behind bulk workers.
+    // Match the title's submit thread priority so queued submissions are not delayed behind bulk workers
+    // (`highest` unless LARP_SUBMIT_AHEAD_PRIORITY says otherwise).
+    let (priority, label) = worker_priority();
     // SAFETY: GetCurrentThread returns a valid pseudo-handle for this thread.
     unsafe {
         use windows::Win32::System::Threading::*;
-        let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
+        let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY(priority));
     }
+    tracing::info!(
+        priority = label,
+        "submit ahead (LARP_SUBMIT_AHEAD): larp-submit-ahead worker started"
+    );
     loop {
         let (work, at) = {
             let mut line = lock();
@@ -312,8 +345,22 @@ pub(crate) fn line(frames: f64) {
 
 #[cfg(test)]
 mod tests {
-    use super::{Drain, Work, opted_value, push, wait_all};
+    use super::{Drain, Work, opted_value, parse_worker_priority, push, wait_all};
     use std::sync::{Arc, Mutex};
+
+    #[test]
+    fn worker_priority_parsing_defaults_to_highest() {
+        for raw in [None, Some(""), Some("highest"), Some("2"), Some("bogus"), Some("3")] {
+            assert_eq!(parse_worker_priority(raw), (2, "highest"), "{raw:?}");
+        }
+        for raw in ["above_normal", "above", "1", " Above_Normal ", "ABOVE"] {
+            assert_eq!(parse_worker_priority(Some(raw)), (1, "above_normal"), "{raw:?}");
+        }
+        for raw in ["normal", "0", " NORMAL\t", " 0 "] {
+            assert_eq!(parse_worker_priority(Some(raw)), (0, "normal"), "{raw:?}");
+        }
+        assert_eq!(parse_worker_priority(Some(" HighEst ")), (2, "highest"));
+    }
 
     #[test]
     fn opt_in_parsing_accepts_expected_values() {
