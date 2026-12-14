@@ -1,0 +1,57 @@
+name: Build vodka.exe (Win64)
+
+on:
+  push:
+    branches:
+      - 'perf/**'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-vodka-exe-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: windows-2025
+    timeout-minutes: 45
+    defaults:
+      run:
+        shell: powershell
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: vodka-win64-v3
+
+      - name: Run larp-gpu unit tests
+        run: cargo test --locked --lib -p larp-gpu
+
+      - name: Check larp-gpu diagnostics feature
+        run: cargo check --locked -p larp-gpu --features diagnostics
+
+      - name: Build release vodka.exe (x86-64-v3, Fat LTO)
+        env:
+          RUSTFLAGS: '-C target-cpu=x86-64-v3'
+          CARGO_PROFILE_RELEASE_LTO: 'fat'
+          CARGO_PROFILE_RELEASE_CODEGEN_UNITS: '1'
+        run: |
+          cargo build --release --locked -p larp --target x86_64-pc-windows-msvc
+          $exe = 'target\x86_64-pc-windows-msvc\release\vodka.exe'
+          $hash = (Get-FileHash -Algorithm SHA256 -LiteralPath $exe).Hash.ToLowerInvariant()
+          "$hash  vodka.exe" | Set-Content -Encoding ASCII -NoNewline 'target\x86_64-pc-windows-msvc\release\SHA256SUMS.txt'
+          Write-Host "Built $exe ($((Get-Item $exe).Length) bytes) sha256=$hash"
+
+      - name: Upload vodka.exe artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: vodka-modified-${{ github.sha }}
+          path: |
+            target/x86_64-pc-windows-msvc/release/vodka.exe
+            target/x86_64-pc-windows-msvc/release/SHA256SUMS.txt
+          retention-days: 14
