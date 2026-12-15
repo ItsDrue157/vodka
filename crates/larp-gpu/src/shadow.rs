@@ -4095,11 +4095,11 @@ static BUFFERS: RwLock<BTreeMap<(u64, usize), Entry>> = RwLock::new(BTreeMap::ne
 type Buffers = BTreeMap<(u64, usize), Entry>;
 
 fn buffers() -> std::sync::RwLockReadGuard<'static, Buffers> {
-    BUFFERS.read().unwrap_or_else(|e| e.into_inner())
+    crate::stallprobe::read(crate::stallprobe::Wait::Buffers, &BUFFERS)
 }
 
 fn buffers_mut() -> std::sync::RwLockWriteGuard<'static, Buffers> {
-    let map = BUFFERS.write().unwrap_or_else(|e| e.into_inner());
+    let map = crate::stallprobe::write(crate::stallprobe::Wait::Buffers, &BUFFERS);
     // Under the lock, before anything changes: an answer a thread kept
     // ([`Kept`]) is given no more.
     OPENED.fetch_add(1, Ordering::Release);
@@ -5453,6 +5453,7 @@ fn lookup(address: u64, len: u64, end: u64) -> Result<Option<Arc<Shadow>>, Uploa
         let bytes = seen.end - key.0;
         // Made with no lock held.
         let needs_card = matches!(plan, Plan::Uploaded(_) | Plan::Owned);
+        let making = crate::stallprobe::span(crate::stallprobe::Wait::Copy);
         let candidate = match plan {
             Plan::Uploaded(object) => Shadow::uploaded_copy(object).map(Arc::new),
             Plan::Owned => Shadow::owned_copy(key.0, bytes, false).map(Arc::new),
@@ -5460,6 +5461,10 @@ fn lookup(address: u64, len: u64, end: u64) -> Result<Option<Arc<Shadow>>, Uploa
                 .or_else(|| mirrored(key.0, bytes, false).map(Arc::new)),
             Plan::Mirrored => mirrored(key.0, bytes, false).map(Arc::new),
         };
+        drop(making);
+        if let Some(copy) = &candidate {
+            crate::stallprobe::copy_made(copy.len);
+        }
         if candidate.is_none() && !needs_card {
             return Ok(None);
         }
@@ -5520,6 +5525,7 @@ fn lookup(address: u64, len: u64, end: u64) -> Result<Option<Arc<Shadow>>, Uploa
                         // Nothing stored: both locks let go while it is made.
                         drop(map);
                         drop(upload.take());
+                        let _probe = crate::stallprobe::span(crate::stallprobe::Wait::Staging);
                         #[cfg(test)]
                         let made = first_upload_tests::make(want);
                         #[cfg(not(test))]

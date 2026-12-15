@@ -801,6 +801,69 @@ impl WorkerSlot {
 
 static WORKER_SLOTS: [WorkerSlot; MOST_THREADS] = [const { WorkerSlot::new() }; MOST_THREADS];
 
+/// Whether the calling thread is one of ours that translates.
+pub(super) fn translator() -> bool {
+    TRANSLATOR.get()
+}
+
+/// `LARP_HEAP_PASS_BOOST=1`: the thread in the view heap's pass runs at
+/// `ABOVE_NORMAL` until the guard goes. [`boost_owner`] raises the thread
+/// whose recording a submission waits for, which may itself stand at the
+/// pass's lock while another thread, not raised, holds it. Off by default.
+pub(crate) struct PassBoost {
+    before: i32,
+    _thread: std::marker::PhantomData<*const ()>,
+}
+
+pub(super) fn pass_boost() -> Option<PassBoost> {
+    static ON: OnceLock<bool> = OnceLock::new();
+    let on = *ON.get_or_init(|| {
+        let on = std::env::var("LARP_HEAP_PASS_BOOST").is_ok_and(|v| matches!(v.trim(), "1" | "on" | "true"));
+        tracing::info!(on, "heap pass: its thread raised for the pass (LARP_HEAP_PASS_BOOST)");
+        on
+    });
+    if on { PassBoost::raise() } else { None }
+}
+
+impl PassBoost {
+    fn raise() -> Option<Self> {
+        use windows_sys::Win32::System::Threading::{
+            GetCurrentThread, GetThreadPriority, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL,
+        };
+        // SAFETY: the pseudo-handle is used on the calling thread.
+        let before = unsafe { GetThreadPriority(GetCurrentThread()) };
+        // (A failed query answers i32::MAX: nothing is raised then.)
+        // SAFETY: as above.
+        if before >= THREAD_PRIORITY_ABOVE_NORMAL
+            || unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL) } == 0
+        {
+            return None;
+        }
+        Some(Self { before, _thread: std::marker::PhantomData })
+    }
+}
+
+impl Drop for PassBoost {
+    fn drop(&mut self) {
+        use windows_sys::Win32::System::Threading::{
+            GetCurrentThread, GetThreadPriority, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL,
+        };
+        // A submission may have raised this worker during the pass
+        // ([`WorkerSlot::boost_if_epoch`], under this lock): the priority is
+        // that boost's from then on, and `ensure_normal` ends it.
+        let ctrl = TRANSLATOR.get().then(|| held(&WORKER_SLOTS[SHARD.get()].ctrl));
+        if ctrl.as_ref().is_some_and(|ctrl| ctrl.boosted) {
+            return;
+        }
+        // SAFETY: the pseudo-handle is used on the calling thread.
+        unsafe {
+            if GetThreadPriority(GetCurrentThread()) == THREAD_PRIORITY_ABOVE_NORMAL {
+                SetThreadPriority(GetCurrentThread(), self.before);
+            }
+        }
+    }
+}
+
 struct OwnerGuard<'a> {
     owner: &'a AtomicU64,
     worker: &'a WorkerSlot,
@@ -1225,7 +1288,7 @@ impl Recording {
             let start = tracing.then(trace::Start::now);
             let (calls, closed) = translate(back, &chunk, &self.abandoned);
             if let Some(start) = start {
-                timing = Some(start.finish(calls, closed, worker));
+                timing = Some(start.finish(calls, closed, worker, self.required.load(Acquire)));
             }
             prev = Some((chunk, closed));
         }
@@ -1713,20 +1776,27 @@ thread_local! {
 
 /// A rewrite of a global table under way on this thread (not `Send`: the locks
 /// it takes are the thread's).
-pub(crate) struct Rewriting(std::marker::PhantomData<*const ()>);
+pub(crate) struct Rewriting {
+    /// When it began, while the stall traces are on.
+    since: Option<std::time::Instant>,
+    _thread: std::marker::PhantomData<*const ()>,
+}
 
 impl Rewriting {
     fn begin() -> Self {
         REWRITING.set(true);
-        Rewriting(std::marker::PhantomData)
+        Rewriting { since: crate::stallprobe::on().then(std::time::Instant::now), _thread: std::marker::PhantomData }
     }
 }
 
 impl Drop for Rewriting {
     fn drop(&mut self) {
         REWRITING.set(false);
-        LOCKED.set(0);
+        let tables = LOCKED.replace(0).count_ones();
         HELD.with_borrow_mut(Vec::clear);
+        if let Some(since) = self.since {
+            crate::stallprobe::rewrote(since, tables);
+        }
     }
 }
 
@@ -1764,7 +1834,7 @@ pub(crate) fn reading(i: u32) -> Option<std::sync::RwLockReadGuard<'static, ()>>
         return None;
     }
     let lane = SHARD.get().min(lanes() - 1);
-    Some(LOCKS[i as usize % TABLES][lane].0.read().unwrap_or_else(|e| e.into_inner()))
+    Some(crate::stallprobe::read(crate::stallprobe::Wait::Tables, &LOCKS[i as usize % TABLES][lane].0))
 }
 
 // ---------------------------------------------------------------------------
@@ -3173,6 +3243,33 @@ mod table_lock_tests {
     /// No lock of table `i` is held for writing.
     fn free(i: usize) -> bool {
         LOCKS[i][..lanes()].iter().all(|s| s.0.try_read().is_ok())
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_pass_boost_ends_with_the_pass_unless_a_submission_raised_the_worker_meanwhile() {
+        use crate::stallprobe::priority;
+        // Its own thread: the priority and the worker's mark are the thread's.
+        std::thread::spawn(|| {
+            let before = priority();
+            let boost = PassBoost::raise().expect("raised");
+            assert_eq!(priority(), 1);
+            assert!(PassBoost::raise().is_none());
+            drop(boost);
+            assert_eq!(priority(), before);
+
+            let slot = MOST_THREADS - 1;
+            TRANSLATOR.set(true);
+            SHARD.set(slot);
+            let boost = PassBoost::raise().expect("raised");
+            held(&WORKER_SLOTS[slot].ctrl).boosted = true;
+            drop(boost);
+            let kept = priority();
+            held(&WORKER_SLOTS[slot].ctrl).boosted = false;
+            assert_eq!(kept, 1);
+        })
+        .join()
+        .unwrap();
     }
 
     #[test]

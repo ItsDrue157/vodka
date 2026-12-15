@@ -2416,7 +2416,8 @@ impl HostHeap {
             }
         }
         #[cfg(not(feature = "diagnostics"))]
-        let mut made = self.made.lock(index);
+        let mut made =
+            crate::stallprobe::timed(crate::stallprobe::Wait::Slot, || self.made.try_lock(index), || self.made.lock(index));
         // For a draw, the wait is timed only when another thread holds
         // the lock.
         #[cfg(feature = "diagnostics")]
@@ -2429,6 +2430,7 @@ impl HostHeap {
             };
             free.unwrap_or_else(|| {
                 let _blocked = for_draw.then(|| drawstat::span(drawstat::LOCK_WAITS, drawstat::LOCK_T));
+                let _probe = crate::stallprobe::span(crate::stallprobe::Wait::Slot);
                 self.made.lock(index)
             })
         };

@@ -56,3 +56,12 @@ jobs:
             target/x86_64-pc-windows-msvc/release/vodka.exe
             target/x86_64-pc-windows-msvc/release/SHA256SUMS.txt
           retention-days: 14
+
+      # Names for the stacks of a WPR/WPA trace of the same build.
+      - name: Upload vodka.pdb artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: vodka-modified-pdb-${{ github.sha }}
+          path: target/x86_64-pc-windows-msvc/release/vodka.pdb
+          if-no-files-found: warn
+          retention-days: 14

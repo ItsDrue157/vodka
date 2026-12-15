@@ -3031,6 +3031,17 @@ pub fn thin_drain() -> Option<impl Sized> {
     thin::drain()
 }
 
+/// Whether the calling thread is one that translates written-down lists.
+pub(crate) fn thin_translator() -> bool {
+    thin::translator()
+}
+
+/// The calling thread raised for the view heap's pass, if asked for
+/// (`LARP_HEAP_PASS_BOOST`).
+pub(crate) fn pass_boost() -> Option<impl Sized> {
+    thin::pass_boost()
+}
+
 /// Held around a draw's reading of persistent table `i` (none unless list
 /// calls are written down: `thin`).
 pub(crate) fn table_reading(i: u32) -> Option<impl Sized> {

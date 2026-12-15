@@ -5722,19 +5722,27 @@ impl State {
         // Publish the frame stamp only after all descriptor updates and refresh
         // requests are recorded so concurrent list recorders on the same frame
         // never skip the pass before refreshes are queued (larp #5504).
-        struct HeapPass<'a> {
+        struct HeapPass<'a, B> {
             completed: &'a AtomicU64,
             stamp: u64,
+            // Let go in this order: the lock, then the thread's priority.
             _lock: std::sync::MutexGuard<'a, ()>,
+            _boost: B,
         }
-        impl<'a> HeapPass<'a> {
-            fn begin(completed: &'a AtomicU64, lock: &'a std::sync::Mutex<()>, frame: u64) -> Option<Self> {
+        impl<'a, B> HeapPass<'a, B> {
+            fn begin(
+                completed: &'a AtomicU64,
+                lock: &'a std::sync::Mutex<()>,
+                frame: u64,
+                boost: impl FnOnce() -> B,
+            ) -> Option<Self> {
                 let stamp = frame.saturating_add(1);
                 if completed.load(Ordering::Acquire) >= stamp {
                     return None;
                 }
-                let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
-                (completed.load(Ordering::Relaxed) < stamp).then_some(Self { completed, stamp, _lock: guard })
+                let guard = crate::stallprobe::pass_lock(lock);
+                (completed.load(Ordering::Relaxed) < stamp)
+                    .then(|| Self { completed, stamp, _lock: guard, _boost: boost() })
             }
             fn finish(self) {
                 self.completed.store(self.stamp, Ordering::Release);
@@ -5743,10 +5751,16 @@ impl State {
         static FRAME: AtomicU64 = AtomicU64::new(0);
         static WHOLE_PASS: std::sync::Mutex<()> = std::sync::Mutex::new(());
         let frame = crate::frame::current();
-        let Some(pass) = HeapPass::begin(&FRAME, &WHOLE_PASS, frame) else {
+        let Some(pass) = HeapPass::begin(&FRAME, &WHOLE_PASS, frame, crate::list::pass_boost) else {
             return Some(gpu);
         };
         let started = std::time::Instant::now();
+        // The slow-pass trace (`heap_trace_us`): no clock is read when off.
+        let threshold_us = heap_trace_us();
+        let traced = threshold_us > 0;
+        let cycles = || if traced { crate::stallprobe::thread_cycles().unwrap_or(0) } else { 0 };
+        let waits_before = crate::stallprobe::waits();
+        let cycles_started = cycles();
         // Diagnostics: the pass is a phase of its own (`crate::vmcalls`).
         let _phase = crate::vmcalls::enter(crate::vmcalls::Phase::HeapPass);
         // Per host heap: what each slot's buffer view reads, kept from pass
@@ -5833,9 +5847,17 @@ impl State {
         // it is named below.
         static GONE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
         let mut alive = !GONE.load(Ordering::Relaxed) && crate::descriptor::host::device_removed().is_none();
-        // The slow-pass trace (`heap_trace_us`): no clock is read when off.
-        let threshold_us = heap_trace_us();
-        let mirror_started = (threshold_us > 0).then(std::time::Instant::now);
+        let select_us = if traced { started.elapsed().as_micros() as u64 } else { 0 };
+        let mirror_started = traced.then(std::time::Instant::now);
+        let cycles_mirror = cycles();
+        // The slot that took longest (microseconds, its index), how many
+        // took half a millisecond, and the slowest 64 in a row
+        // (microseconds, thread cycles).
+        let mut slot_at = mirror_started;
+        let mut worst_slot = (0u64, 0u32);
+        let mut slow_slots = 0usize;
+        let mut block = (mirror_started, cycles_mirror);
+        let mut worst_block = (0u64, 0u64);
         let mut reused_lookup = 0usize;
         for (n, &index) in slots.iter().enumerate() {
             // For a slot of the sweep's share: whether the title wrote it
@@ -5926,13 +5948,34 @@ impl State {
                 }
                 now
             });
+            if let Some(at) = slot_at {
+                let now = std::time::Instant::now();
+                let us = (now - at).as_micros() as u64;
+                if us > worst_slot.0 {
+                    worst_slot = (us, index);
+                }
+                slow_slots += usize::from(us >= 500);
+                slot_at = Some(now);
+                if n % 64 == 63 || n + 1 == slots.len() {
+                    let counted = cycles();
+                    let us = block.0.map_or(0, |from| (now - from).as_micros() as u64);
+                    if us > worst_block.0 {
+                        worst_block = (us, counted.saturating_sub(block.1));
+                    }
+                    block = (Some(now), counted);
+                }
+            }
         }
+        let cycles_mirrored = cycles();
         let mirror_us = mirror_started.map_or(0, |at| at.elapsed().as_micros() as u64);
         // Per host copy, the span its picked views cover ([`Picks`]' own).
         let views = picks.views;
+        let spans_started = traced.then(std::time::Instant::now);
         let spans = picks.published_spans();
+        let spans_us = spans_started.map_or(0, |at| at.elapsed().as_micros() as u64);
         drop(kept);
-        let defer_started = (threshold_us > 0).then(std::time::Instant::now);
+        let defer_started = traced.then(std::time::Instant::now);
+        let cycles_defer = cycles();
         // The pass itself is gated to once per frame above, so every copy's
         // span is already refreshed at most once a frame (including unwatched
         // memory, which must be refreshed every frame so streamed geometry is
@@ -5962,11 +6005,21 @@ impl State {
                 }
             }
         }
+        // Before the guard goes, and a boost with it.
+        let priority = if traced { crate::stallprobe::priority() } else { 0 };
         pass.finish();
         if let Some(defer_started) = defer_started {
             let defer_us = defer_started.elapsed().as_micros() as u64;
             let total_us = started.elapsed().as_micros() as u64;
             if total_us >= threshold_us {
+                let ended = cycles();
+                let cpu_ms = |from: u64, to: u64| crate::stallprobe::cpu_us(to.saturating_sub(from)) as f64 / 1_000.0;
+                let waited = crate::stallprobe::waits().since(waits_before);
+                let worst_view: String = heap
+                    .handle(worst_slot.1)
+                    .and_then(crate::descriptor::view)
+                    .map(|v| format!("{v:?}").chars().take(120).collect())
+                    .unwrap_or_default();
                 tracing::info!(
                     total_ms = total_us as f64 / 1_000.0,
                     mirror_ms = mirror_us as f64 / 1_000.0,
@@ -5979,6 +6032,23 @@ impl State {
                     reused_lookup,
                     spans = spans.len(),
                     views,
+                    tid = crate::host::thread_id(),
+                    worker = crate::list::thin_translator(),
+                    priority,
+                    cpu_ms = cpu_ms(cycles_started, ended),
+                    select_ms = select_us as f64 / 1_000.0,
+                    mirror_cpu_ms = cpu_ms(cycles_mirror, cycles_mirrored),
+                    spans_ms = spans_us as f64 / 1_000.0,
+                    defer_cpu_ms = cpu_ms(cycles_defer, ended),
+                    worst_slot_ms = worst_slot.0 as f64 / 1_000.0,
+                    worst_slot = worst_slot.1,
+                    slow_slots,
+                    worst_64_ms = worst_block.0 as f64 / 1_000.0,
+                    worst_64_cpu_ms = cpu_ms(0, worst_block.1),
+                    copies_made = waited.copies,
+                    copies_made_mb = waited.copy_bytes as f64 / 1e6,
+                    waits = %waited,
+                    worst_view = %worst_view,
                     "buffer views picked by index: a slow heap pass"
                 );
             }

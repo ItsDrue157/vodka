@@ -1148,6 +1148,7 @@ fn wait_for(p: &Arc<Pending>, frame: u64) {
         }
     }
     let started = Instant::now();
+    let _probe = crate::stallprobe::span(crate::stallprobe::Wait::Pipeline);
     let made_here_flag = claim(p);
     if made_here_flag {
         let _noted = crate::stall::doing(crate::stall::Doing::PipelineMake, frame);

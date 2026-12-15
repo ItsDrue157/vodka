@@ -72,6 +72,16 @@ pub(crate) enum Place {
     FrameWait,
 }
 
+impl Place {
+    pub(crate) const COUNT: usize = Place::FrameWait as usize + 1;
+    /// In the order above (`crate::stallprobe`).
+    pub(crate) const NAMES: [&str; Place::COUNT] = [
+        "lock", "plan", "blocked", "sweep", "begin", "ask_once", "steps", "preludes", "flush", "snapshots",
+        "pieces_send", "texture_send", "small_send", "card_before", "execute", "after", "sync", "queue", "join",
+        "most", "land", "release", "present", "signal", "wait", "frame_wait",
+    ];
+}
+
 /// A wait or host call inside a place ([`within`]).
 #[derive(Clone, Copy)]
 pub(crate) enum Kind {
@@ -129,26 +139,30 @@ fn of(place: Place) -> Zone {
 pub(crate) struct Opened {
     zone: Option<Zone>,
     outer: Option<Zone>,
+    /// Its time in an ordinary build, while the stall traces are on.
+    _probe: Option<crate::stallprobe::Entered>,
 }
 
 /// In `place` until the guard goes.
 pub(crate) fn enter(place: Place) -> Opened {
+    let _probe = crate::stallprobe::enter(place as usize);
     if !larp_tracy::ON {
-        return Opened { zone: None, outer: None };
+        return Opened { zone: None, outer: None, _probe };
     }
     let zone = of(place);
     let outer = STAGE.with(|s| s.take());
-    Opened { zone: Some(zone), outer }
+    Opened { zone: Some(zone), outer, _probe }
 }
 
 /// `Host::submit` until the guard goes: its first stage is the lock.
 pub(crate) fn submission() -> Opened {
+    let _probe = crate::stallprobe::enter(Place::Lock as usize);
     if !larp_tracy::ON {
-        return Opened { zone: None, outer: None };
+        return Opened { zone: None, outer: None, _probe };
     }
     let zone = larp_tracy::zone!("submission");
     let outer = STAGE.with(|s| s.replace(Some(of(Place::Lock))));
-    Opened { zone: Some(zone), outer }
+    Opened { zone: Some(zone), outer, _probe }
 }
 
 impl Drop for Opened {
@@ -167,6 +181,7 @@ impl Drop for Opened {
 
 /// The next stage of a submission (or the next part of a place).
 pub(crate) fn to(place: Place) {
+    crate::stallprobe::to(place as usize);
     if !larp_tracy::ON {
         return;
     }

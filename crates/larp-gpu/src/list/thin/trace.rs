@@ -2,6 +2,7 @@
 //! is summarized. Its lifetime can begin well before the submission.
 
 use super::{Recording, held};
+use crate::stallprobe::{self, Waits, thread_cycles};
 use smallvec::SmallVec;
 use std::fmt;
 use std::sync::Arc;
@@ -9,42 +10,22 @@ use std::time::{Duration, Instant};
 
 const CAPACITY: usize = 64;
 
-#[cfg(windows)]
-fn thread_cycles() -> Option<u64> {
-    use windows_sys::Win32::Foundation::HANDLE;
-    use windows_sys::Win32::System::Threading::GetCurrentThread;
-
-    // The windows-sys binding needs the separate WindowsProgramming feature.
-    #[link(name = "kernel32")]
-    unsafe extern "system" {
-        fn QueryThreadCycleTime(thread: HANDLE, cycles: *mut u64) -> i32;
-    }
-    let mut cycles = 0;
-    // SAFETY: the pseudo-handle is valid on this thread and the output is
-    // writable for the duration of the synchronous query.
-    let ok = unsafe { QueryThreadCycleTime(GetCurrentThread(), &mut cycles) };
-    (ok != 0).then_some(cycles)
-}
-
-#[cfg(not(windows))]
-fn thread_cycles() -> Option<u64> {
-    None
-}
-
 pub(super) struct Start {
     at: Instant,
     cycles: Option<u64>,
+    waits: Waits,
 }
 
 impl Start {
     pub(super) fn now() -> Self {
         let cycles = thread_cycles();
-        Self { at: Instant::now(), cycles }
+        Self { at: Instant::now(), cycles, waits: stallprobe::waits() }
     }
 
-    pub(super) fn finish(self, calls: u64, closed: bool, worker: bool) -> Chunk {
+    pub(super) fn finish(self, calls: u64, closed: bool, worker: bool, required: bool) -> Chunk {
         let duration = self.at.elapsed();
         let cycles = self.cycles.and_then(|before| thread_cycles()?.checked_sub(before));
+        stallprobe::chunk(duration, cycles, stallprobe::waits().since(self.waits), calls, worker, required);
         Chunk { start: self.at, duration, calls, closed, worker, tid: crate::host::thread_id(), cycles }
     }
 }

@@ -15661,6 +15661,7 @@ impl Meter {
         } else {
             [[0; 2]; 2]
         };
+        let probed = crate::stallprobe::frame(now);
         if let Some(before) = self.presented.replace(now) {
             let dt_us = (now - before).as_micros().min(u128::from(u32::MAX)) as u32;
             self.intervals.push(dt_us);
@@ -15687,6 +15688,9 @@ impl Meter {
                     making = crate::pipeline::making(),
                     "hitch: frame interval exceeded threshold"
                 );
+                if let Some(probed) = &probed {
+                    probed.report();
+                }
                 #[cfg(feature = "diagnostics")]
                 if let Some([(title_count, title_us), (null_count, null_us)]) = fence_waits {
                     tracing::warn!(
